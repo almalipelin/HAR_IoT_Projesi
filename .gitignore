@@ -3,3 +3,7 @@ test.csv
 __pycache__/
 *.pyc
 .vscode/
+# Geçici model dosyaları (karsilastirma.py vb.); eğitilmiş ana model repoda kalır
+*.pkl
+*.joblib
+!har_model.pkl
