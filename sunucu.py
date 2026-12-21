@@ -1,98 +1,81 @@
 import time
-import joblib
-import pandas as pd
-from flask import Flask, request, jsonify
+from flask import Flask, jsonify, request
+import config
+from predictor import ActivityPredictor
+from protocol import PacketCodec
+from tracker import DeviceTracker
 
 app = Flask(__name__)
 
-# Eğitilmiş modeli ve eğitimdeki sütun sırasını yükle
-paket = joblib.load("har_model.pkl")
-model = paket["model"]
-feature_columns = paket["feature_columns"]
-
-# Canlı demo istatistikleri
-toplam_paket = 0
-dogru_sayisi = 0
-gecikmeler_ms = []
-paket_boyutlari_byte = []
+codec = PacketCodec()
+predictor = ActivityPredictor(config.MODEL_PATH)
+tracker = DeviceTracker(config.HAREKETSIZ_SINIFLAR, config.HAREKETSIZ_ESIGI)
 
 
 @app.route("/tahmin", methods=["POST"])
 def tahmin():
-    global toplam_paket, dogru_sayisi
+    try:
+        paket = codec.decode(
+            request.get_data(),
+            request.headers.get("Content-Encoding", ""),
+        )
+        tahmin_edilen, guven = predictor.tahmin_et(paket["features"])
+    except (ValueError, OSError) as e:
+        return jsonify({"hata": str(e)}), 400
 
-    # Gelen JSON paketinin ham boyutunu (byte) ölç
-    ham_boyut = len(request.get_data())
-    veri = request.get_json()
+    gecikme_ms = (time.time() - paket["timestamp"]) * 1000
+    kayit = tracker.kaydet(
+        device_id=paket["device_id"],
+        paket_format=paket["format"],
+        tahmin=tahmin_edilen,
+        gercek=paket["true_label"],
+        ham_boyut=paket["size_bytes"],
+        gecikme_ms=gecikme_ms,
+    )
 
-    if not veri or "features" not in veri:
-        return jsonify({"hata": "Eksik 'features' verisi"}), 400
-
-    gonderim_zamani = veri.get("timestamp", time.time())
-    gercek = veri.get("true_label", "BILINMIYOR")
-    ozellikler = veri["features"]
-
-    # Özellikleri eğitimdeki aynı sütun sırasıyla DataFrame'e çevir
-    X_yeni = pd.DataFrame([ozellikler], columns=feature_columns)
-
-    # Tahmin ve güven skorunu hesapla
-    tahmin_edilen = model.predict(X_yeni)[0]
-    olasiliklar = model.predict_proba(X_yeni)[0]
-    guven = float(max(olasiliklar)) * 100
-
-    # Yerel iletim + tahmin gecikmesi (milisaniye)
-    gecikme_ms = (time.time() - gonderim_zamani) * 1000
-
-    # Sayaçları güncelle
-    toplam_paket += 1
-    durum = "DOGRU" if tahmin_edilen == gercek else "YANLIS"
-    if durum == "DOGRU":
-        dogru_sayisi += 1
-    gecikmeler_ms.append(gecikme_ms)
-    paket_boyutlari_byte.append(ham_boyut)
-
-    anlik_basari = (dogru_sayisi / toplam_paket) * 100
-
+    durum = "DOGRU" if kayit["dogru_mu"] else "YANLIS"
+    uyari_ek = f" | [!] {kayit['uyari']}" if kayit["uyari"] else ""
     print(
-        f"Paket #{toplam_paket:03d} | "
-        f"Tahmin: {tahmin_edilen:<18} (%{guven:5.1f}) | "
-        f"Gerçek: {gercek:<18} | {durum:<6} | "
-        f"Boyut: {ham_boyut / 1024:.2f} KB | "
-        f"Gecikme: {gecikme_ms:.1f} ms | "
-        f"Anlık Başarı: %{anlik_basari:.1f}",
+        f"[{paket['device_id']:<12}] #{kayit['paket_no']:03d} | Fmt: {paket['format']:<4} | "
+        f"Tahmin: {tahmin_edilen:<18} (%{guven:5.1f}) | Gerçek: {paket['true_label']:<18} | "
+        f"{durum:<6} | {paket['size_bytes'] / 1024:5.2f} KB | {gecikme_ms:5.1f} ms | "
+        f"Başarı: %{kayit['cihaz_basari']:5.1f}{uyari_ek}",
         flush=True,
     )
 
     return jsonify(
         {
-            "paket_no": toplam_paket,
+            "device_id": paket["device_id"],
+            "paket_no": kayit["paket_no"],
+            "format": paket["format"],
             "tahmin": tahmin_edilen,
             "guven_yuzde": round(guven, 2),
+            "dogru_mu": kayit["dogru_mu"],
             "gecikme_ms": round(gecikme_ms, 2),
-            "paket_boyutu_kb": round(ham_boyut / 1024, 2),
+            "paket_boyutu_byte": paket["size_bytes"],
+            "paket_boyutu_kb": round(paket["size_bytes"] / 1024, 2),
+            "uyari": kayit["uyari"],
         }
     )
 
 
 @app.route("/ozet", methods=["GET"])
 def ozet():
-    if toplam_paket == 0:
-        return jsonify({"mesaj": "Henüz paket alınmadı."})
+    return jsonify(tracker.ozet())
 
-    return jsonify(
-        {
-            "toplam_paket": toplam_paket,
-            "dogru_sayisi": dogru_sayisi,
-            "dogruluk_yuzde": round((dogru_sayisi / toplam_paket) * 100, 2),
-            "ort_gecikme_ms": round(sum(gecikmeler_ms) / len(gecikmeler_ms), 2),
-            "ort_paket_boyutu_kb": round(
-                (sum(paket_boyutlari_byte) / len(paket_boyutlari_byte)) / 1024, 2
-            ),
-        }
-    )
+
+@app.route("/sifirla", methods=["POST"])
+def sifirla():
+    tracker.sifirla()
+    print("\n--- Sunucu istatistikleri sıfırlandı ---\n", flush=True)
+    return jsonify({"durum": "sifirlandi"})
 
 
 if __name__ == "__main__":
-    print("IoT HAR Sunucusu başlatıldı -> http://127.0.0.1:5000", flush=True)
-    print("Sensör verisi bekleniyor...\n", flush=True)
-    app.run(host="127.0.0.1", port=5000, debug=False)
+    print(f"IoT HAR Sunucusu (v2 - Modüler) -> {config.BASE_URL}", flush=True)
+    print(
+        f"Hareketsizlik uyarı kuralı: Art arda {config.HAREKETSIZ_ESIGI} adet "
+        f"{sorted(config.HAREKETSIZ_SINIFLAR)}\n",
+        flush=True,
+    )
+    app.run(host=config.HOST, port=config.PORT, debug=False, threaded=True)
